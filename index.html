@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#05061a">
+<title>Make a Wish</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center;
+         touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; aspect-ratio: 2 / 3; height: min(100vh, 150vw); height: min(100dvh, 150vw); width: auto;
+           cursor: pointer; -webkit-tap-highlight-color: transparent; }
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="1200"></canvas>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Make a Wish - an interactive birthday surprise (browser version)
+// ENTER / tap: start   hold SPACE / hold finger: make a wish   R: restart   F: fullscreen
+// ---------------------------------------------------------------------------
+const W = 800, H = 1200;
+const CW = 560, CH = 540, CAKE_X = (W - CW) / 2, CAKE_Y = 330, N_CANDLES = 9;
+const IVORY = [246, 237, 217], CHAMPAGNE = [236, 208, 140], GOLD = [214, 178, 96];
+const NAVY = [24, 34, 96], FROST = [252, 248, 238];
+const SPARK_COLORS = [[255,208,110],[255,244,225],[255,170,150],[170,205,255],[255,150,60],[245,222,160]];
+const CONFETTI_COLORS = [GOLD, CHAMPAGNE, IVORY, [255,255,255], [190,150,70], [250,230,170]];
+const TOUCH = matchMedia("(pointer: coarse)").matches;
+const SERIF = 'Georgia, "Palatino Linotype", "Book Antiqua", "Times New Roman", serif';
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+// --- helpers ---------------------------------------------------------------
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const easeOutCubic = t => { t = clamp(t); return 1 - (1 - t) ** 3; };
+const easeOutBack = (t, s = 1.6) => { t = clamp(t) - 1; return 1 + t * t * ((s + 1) * t + s); };
+const approach = (cur, target, rate, dt) => cur + (target - cur) * (1 - Math.exp(-rate * dt));
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) * 2;
+function windowF(t, a, b, c, d) {
+  if (t < a || t > d) return 0;
+  if (t < b) return smooth((t - a) / (b - a));
+  if (t <= c) return 1;
+  return 1 - smooth((t - c) / (d - c));
+}
+function mulberry(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function shade(nx) {
+  nx = clamp(nx, -1, 1);
+  const lam = Math.sqrt(1 - nx * nx);
+  return 0.58 + 0.40 * lam - 0.10 * nx + 0.14 * Math.exp(-(((nx + 0.45) / 0.16) ** 2));
+}
+function makeCanvas(w, h) { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+function pixels(w, h, fn) {             // fn(x, y, out) writes r,g,b,a into out
+  const c = makeCanvas(w, h), g = c.getContext("2d"), img = g.createImageData(w, h), d = img.data, o = [0, 0, 0, 0];
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i += 4) {
+    o[0] = o[1] = o[2] = o[3] = 0; fn(x, y, o); d[i] = o[0]; d[i + 1] = o[1]; d[i + 2] = o[2]; d[i + 3] = o[3];
+  }
+  g.putImageData(img, 0, 0); return c;
+}
+const rgb = (c, k = 1) => `rgb(${c[0] * k | 0},${c[1] * k | 0},${c[2] * k | 0})`;
+
+// --- pre-rendered art ------------------------------------------------------
+function radialBg(c0, c1, cx, cy, radius, power = 1.3) {
+  return pixels(W, H, (x, y, o) => {
+    const d = Math.sqrt((x - cx) ** 2 + ((y - cy) * 0.85) ** 2) / radius;
+    const t = clamp(d) ** power, n = gauss() * 1.2;
+    o[0] = c0[0] * (1 - t) + c1[0] * t + n; o[1] = c0[1] * (1 - t) + c1[1] * t + n; o[2] = c0[2] * (1 - t) + c1[2] * t + n; o[3] = 255;
+  });
+}
+function makeGlow(r, color, sharp) {      // used with 'lighter' compositing
+  return pixels(2 * r, 2 * r, (x, y, o) => {
+    const d = Math.hypot(x - r + 0.5, y - r + 0.5) / r, f = clamp(1 - d) ** sharp;
+    o[0] = color[0] * f; o[1] = color[1] * f; o[2] = color[2] * f; o[3] = 255;
+  });
+}
+function makeSpotlight() {
+  return pixels(W, H, (x, y, o) => {
+    const hw = 40 + 0.36 * y, cone = Math.exp(-(((x - W / 2) / hw) ** 2) * 2.2);
+    const ang = Math.atan2(x - W / 2, y + 80), rays = 0.8 + 0.2 * Math.sin(ang * 46) * Math.sin(ang * 17 + 1.3);
+    const fall = clamp(1 - y / 1050) ** 0.8;
+    o[0] = 215; o[1] = 205; o[2] = 255;
+    o[3] = cone * rays * fall * 120 + 55 * Math.exp(-(((x - W / 2) / 320) ** 2) - ((y - 560) / 230) ** 2);
+  });
+}
+function makeRevealGlow() {
+  return pixels(W, H, (x, y, o) => {
+    const d = Math.sqrt(((x - W / 2) / 430) ** 2 + ((y - 560) / 560) ** 2);
+    o[0] = 236; o[1] = 206 + 14 * clamp(1 - d); o[2] = 210; o[3] = Math.exp(-((d / 0.62) ** 2)) * 215;
+  });
+}
+function makeSoft(w, h, color, strength, k) {
+  return pixels(w, h, (x, y, o) => {
+    const d = ((x - w / 2) / (w / 2)) ** 2 + ((y - h / 2) / (h / 2)) ** 2;
+    o[0] = color[0]; o[1] = color[1]; o[2] = color[2]; o[3] = Math.exp(-d * k) * strength;
+  });
+}
+
+function makeCake() {
+  const S = 2, w = CW * S, h = CH * S, cx = w / 2;
+  const big = makeCanvas(w, h), g = big.getContext("2d"), img = g.createImageData(w, h), D = img.data;
+  const rng = mulberry(11);
+  function cylinder(rx, ry, yt, yb, side, top, drip, band) {
+    rx *= S; ry *= S; yt *= S; yb *= S;
+    let dr = null;
+    if (drip) {
+      dr = new Float32Array(w).fill(7 * S);
+      for (let k = 0; k < Math.floor(rx / S / 7); k++) {
+        const c = cx - rx + rng() * 2 * rx, L = (10 + rng() * 24) * S, wd = (5 + rng() * 4) * S;
+        for (let x = Math.max(0, Math.floor(c - wd)); x < Math.min(w, Math.ceil(c + wd)); x++) {
+          const u = (x - c) / wd; dr[x] = Math.max(dr[x], 7 * S + L * Math.sqrt(Math.max(0, 1 - u * u)));
+        }
+      }
+    }
+    const y0 = Math.max(0, Math.floor(yt - ry)), y1 = Math.min(h - 1, Math.ceil(yb + ry));
+    const x0 = Math.max(0, Math.floor(cx - rx)), x1 = Math.min(w - 1, Math.ceil(cx + rx));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const nx = (x - cx) / rx; if (Math.abs(nx) > 1) continue;
+      const sq = Math.sqrt(1 - nx * nx), dy = (y - yt) / ry, i = (y * w + x) * 4;
+      let r, gg, b;
+      if (nx * nx + dy * dy <= 1) {
+        const k = 0.95 - 0.05 * nx + 0.03 * dy, n = gauss() * 2;
+        r = top[0] * k + n; gg = top[1] * k + n; b = top[2] * k + n;
+      } else if (y >= yt && y <= yb + ry * sq) {
+        const sh = shade(nx), vt = clamp((y - yt) / (yb - yt)), rel = y - (yt + ry * sq);
+        let col = side, k = sh * (1 - 0.14 * vt);
+        if (dr && rel < dr[x]) { col = FROST; k = sh * 1.04; }
+        if (band) {
+          const [b0, b1, bc] = band;
+          if (rel >= b0 * S && rel <= b1 * S) {
+            const bv = (rel - b0 * S) / ((b1 - b0) * S);
+            col = bc; k = sh * (0.85 + 0.3 * Math.exp(-(((bv - 0.3) / 0.25) ** 2)));
+          }
+          if (Math.abs(rel - b0 * S) < 1.5 * S || Math.abs(rel - b1 * S) < 1.5 * S) { col = GOLD; k = sh; }
+        }
+        const n = gauss() * 2.5;
+        r = col[0] * k + n; gg = col[1] * k + n; b = col[2] * k + n;
+      } else continue;
+      D[i] = r; D[i + 1] = gg; D[i + 2] = b; D[i + 3] = 255;
+    }
+    return [rx, ry, yt, yb];
+  }
+  cylinder(268, 50, 468, 482, [170, 128, 52], [226, 190, 110]);
+  const [brx, bry, byt] = cylinder(222, 46, 330, 458, IVORY, FROST, true, [74, 100, NAVY]);
+  const [trx, try_, tyt, tyb] = cylinder(148, 33, 212, 330, IVORY, FROST, true);
+  g.putImageData(img, 0, 0);
+
+  function circle(x, y, r, c) { g.fillStyle = c; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill(); }
+  function pearls(rx, ry, yc, r, n, col = "rgb(236,232,226)") {
+    for (let i = 0; i <= n; i++) {
+      const a = -Math.PI / 2 + Math.PI * i / n, x = cx + rx * Math.sin(a) * 0.985, y = yc + ry * Math.cos(a);
+      circle(x, y + r * 0.4, r, "rgb(150,145,140)"); circle(x, y, r, col);
+      circle(x - r * 0.35, y - r * 0.35, Math.max(1, r * 0.35), "#fff");
+    }
+  }
+  pearls(brx, bry, byt, 4.2 * S, 46);
+  pearls(trx, try_, tyb + 2 * S, 4.0 * S, 34);
+  pearls(brx * 0.99, bry, byt + 87 * S, 1.6 * S, 60, "rgb(250,250,255)");
+  pearls(trx, try_, tyt, 3.0 * S, 30);
+  for (let k = 0; k < 140; k++) {
+    const a = rand(-1.4, 1.4), depth = rand(6, 60) * S, tier = Math.random() < 0.5;
+    const [rx, ry, yt] = tier ? [brx, bry, byt] : [trx, try_, tyt];
+    circle(cx + rx * Math.sin(a) * rand(0.85, 0.98), yt + ry * Math.cos(a) + depth, rand(0.8, 1.6) * S, "rgb(205,200,190)");
+  }
+  const cake = makeCanvas(CW, CH), cg = cake.getContext("2d");
+  cg.imageSmoothingQuality = "high"; cg.drawImage(big, 0, 0, CW, CH);
+
+  // darkening overlay, stronger toward the bottom
+  const src = cg.getImageData(0, 0, CW, CH).data;
+  const dark = makeCanvas(CW, CH), dg = dark.getContext("2d"), di = dg.createImageData(CW, CH);
+  for (let y = 0, i = 0; y < CH; y++) for (let x = 0; x < CW; x++, i += 4) {
+    di.data[i] = 4; di.data[i + 1] = 3; di.data[i + 2] = 8; di.data[i + 3] = src[i + 3] * (0.45 + 0.55 * y / CH);
+  }
+  dg.putImageData(di, 0, 0);
+
+  const bases = [], tcx = CW / 2, tcy = 212, crx = 148 * 0.64, cry = 33 * 0.64;
+  for (let k = 0; k < N_CANDLES - 1; k++) {
+    const a = k * 2 * Math.PI / (N_CANDLES - 1) + 0.25;
+    bases.push([tcx + crx * Math.cos(a), tcy + cry * Math.sin(a)]);
+  }
+  bases.push([tcx + 4, tcy - 2]);
+  return { cake, dark, bases };
+}
+
+function makeCandle(h, navy, w = 10) {
+  const a = navy ? NAVY : IVORY, b = navy ? [40, 54, 130] : [226, 210, 175];
+  return pixels(w, h + 8, (x, y, o) => {
+    if (y >= 1 && y < 9 && (x === w / 2 - 1 || x === w / 2)) { o[0] = 40; o[1] = 30; o[2] = 25; o[3] = 255; return; }
+    if (y < 8) return;
+    const sh = shade((x - (w - 1) / 2) / (w / 2)), c = Math.floor((y - 8 + x * 1.1) / 6) % 2 === 0 ? a : b;
+    o[0] = c[0] * sh; o[1] = c[1] * sh; o[2] = c[2] * sh; o[3] = 255;
+  });
+}
+
+function makeBalloon(color, rx = 40, ry = 50) {
+  const S = 2, w = (2 * rx + 6) * S, h = (2 * ry + 16) * S, cx = w / 2, cy = (ry + 3) * S;
+  const big = pixels(w, h, (x, y, o) => {
+    const nx = (x - cx) / (rx * S); let ny = (y - cy) / (ry * S); if (ny > 0) ny *= 1.1;
+    const d2 = nx * nx + ny * ny; if (d2 > 1) return;
+    const lam = Math.sqrt(1 - d2), spec = Math.exp(-(((nx + 0.38) ** 2 + (ny + 0.42) ** 2) / 0.03));
+    for (let k = 0; k < 3; k++) o[k] = color[k] * (0.55 + 0.5 * lam) + 255 * spec * 0.8;
+    o[3] = 120 + 80 * (1 - lam) + 60 * spec;
+  });
+  const g = big.getContext("2d"), kx = cx, ky = cy + ry * S / 1.1;
+  g.fillStyle = rgb(color); g.beginPath(); g.moveTo(kx, ky - 2); g.lineTo(kx - 5 * S, ky + 8 * S); g.lineTo(kx + 5 * S, ky + 8 * S); g.fill();
+  const out = makeCanvas(w / S, h / S); out.getContext("2d").drawImage(big, 0, 0, w / S, h / S);
+  return out;
+}
+
+function textCanvas(text, size, { bold = false, italic = false, spacing = 0, gold = false, color = "#fff", shadow = gold } = {}) {
+  const f = `${italic ? "italic " : ""}${bold ? "bold " : ""}${size}px ${SERIF}`;
+  const m = makeCanvas(1, 1).getContext("2d"); m.font = f;
+  const chars = spacing ? [...text] : [text];
+  const widths = chars.map(ch => m.measureText(ch).width);
+  const tw = widths.reduce((a, b) => a + b, 0) + spacing * (chars.length - 1);
+  const th = Math.ceil(size * 1.3), pad = 10;
+  const c = makeCanvas(Math.ceil(tw) + pad * 2, th + pad * 2), g = c.getContext("2d");
+  g.font = f; g.textBaseline = "middle";
+  const draw = (style, dx, dy) => {
+    g.fillStyle = style; let x = pad + dx;
+    chars.forEach((ch, i) => { g.fillText(ch, x, pad + th / 2 + dy); x += widths[i] + spacing; });
+  };
+  if (shadow) draw("rgba(12,8,4,0.6)", 2, 5);
+  if (gold) {
+    const gr = g.createLinearGradient(0, pad + th * 0.15, 0, pad + th * 0.85);
+    gr.addColorStop(0, "rgb(255,242,196)"); gr.addColorStop(0.42, "rgb(255,236,160)");
+    gr.addColorStop(0.5, "rgb(236,196,108)"); gr.addColorStop(1, "rgb(170,120,46)");
+    draw(gr, 0, 0);
+  } else draw(color, 0, 0);
+  return c;
+}
+
+function blitCenter(img, x, y, alpha = 1, scale = 1) {
+  if (alpha <= 0.003 || scale <= 0.01) return;
+  const w = img.width * scale, h = img.height * scale;
+  ctx.globalAlpha = clamp(alpha); ctx.drawImage(img, x - w / 2, y - h / 2, w, h); ctx.globalAlpha = 1;
+}
+
+// --- the show --------------------------------------------------------------
+const art = {};
+function buildArt() {
+  art.bgBlue = radialBg([34, 52, 140], [4, 6, 24], W / 2, 430, 760);
+  art.bgDark = radialBg([24, 22, 44], [2, 2, 6], W / 2, 600, 760);
+  art.bgParty = radialBg([46, 38, 82], [4, 4, 12], W / 2, 600, 780);
+  art.spot = makeSpotlight();
+  art.reveal = makeRevealGlow();
+  art.shadow = makeSoft(640, 110, [0, 0, 0], 170, 2.6);
+  art.puff = makeSoft(64, 64, [150, 150, 162], 255, 3.6);
+  Object.assign(art, makeCake());
+  art.balloons = [[210, 214, 230], [236, 208, 140], [240, 180, 170], [230, 225, 215]].map(c => makeBalloon(c));
+  art.flameGlow = makeGlow(70, [255, 150, 60], 1.8);
+  art.cakeGlow = makeGlow(300, [110, 70, 28], 1.6);
+  art.dotGlow = makeGlow(26, [255, 210, 120], 2.0);
+
+  const soft = [220, 214, 200];
+  art.tTitle = textCanvas("MAKE A WISH", 76, { bold: true, spacing: 10, gold: true });
+  art.tSub = textCanvas("an interactive birthday surprise", 30, { italic: true, color: rgb(soft) });
+  art.tEnter = textCanvas(TOUCH ? "Tap to begin" : "Press ENTER to begin", 26, { italic: true, color: "rgb(230,224,210)" });
+  art.tSomeone = textCanvas("Someone special is celebrating today...", 30, { italic: true, color: "rgb(236,230,214)" });
+  art.tHold = textCanvas(TOUCH ? "Touch and hold to make your wish" : "Press and hold SPACE to make your wish", 26, { italic: true, color: "rgb(200,194,180)" });
+  art.tKeep = textCanvas("Keep holding...", 26, { italic: true, color: "rgb(236,222,190)" });
+  art.tCount = { 3: 0, 2: 0, 1: 0 };
+  for (const n of [3, 2, 1]) art.tCount[n] = textCanvas(String(n), 230, { bold: true, color: "rgb(190,186,196)" });
+  art.tMade = textCanvas("WISH MADE.", 70, { bold: true, spacing: 6, gold: true });
+  art.tBegin = textCanvas("Now let the beautiful things begin.", 30, { italic: true, color: "rgb(250,244,236)" });
+  art.tTag = textCanvas("May every little wish find its way to you.", 34, { italic: true, color: "rgb(246,238,220)" });
+  art.tReplay = textCanvas(TOUCH ? "Tap to replay" : "Press R to replay", 26, { italic: true, color: rgb(soft) });
+  art.tHint = textCanvas(TOUCH ? "" : "R  restart        F  fullscreen        ESC  exit", 20, { spacing: 1, color: "rgb(120,116,130)" });
+
+  let size = 118; const m = makeCanvas(1, 1).getContext("2d");
+  while (true) { m.font = `bold ${size}px ${SERIF}`; if (m.measureText("BIRTHDAY!").width + 8 * 9 < 740) break; size -= 4; }
+  art.letters = []; let idx = 0;
+  for (const [word, cy] of [["HAPPY", 935], ["BIRTHDAY!", 1035]]) {
+    const sp = 8, total = m.measureText(word).width + sp * (word.length - 1); const x0 = W / 2 - total / 2;
+    [...word].forEach((ch, i) => {
+      const cx = x0 + m.measureText(word.slice(0, i)).width + sp * i + m.measureText(ch).width / 2;
+      art.letters.push([textCanvas(ch, size, { bold: true, gold: true }), cx, cy, idx++]);
+    });
+  }
+  const r = mulberry(5);
+  art.stars = Array.from({ length: 170 }, () => [r() * W, r() * H, 0.3 + r() * 0.7, 0.5 + r() * 2, r() * 6.3, r() < 0.15]);
+}
+
+const S = {};
+function reset() {
+  Object.assign(S, { state: "title", st: 0, t: 0, cakeY: H + 60, hold: 0, holding: false, promptA: 0, keepA: 0,
+    mixDark: 0, mixParty: 0, cakeDim: 0, dark: 0, reveal: 0,
+    sparks: [], rockets: [], confetti: [], balloons: [], smoke: [], nextFw: 0, nextBalloon: 1.5 });
+  const heights = [56, 62, 52, 66, 58, 54, 64, 60, 68];
+  S.candles = art.bases.map(([bx, by], i) => ({ bx, by, h: heights[i], sprite: makeCandle(heights[i], i % 2 === 0),
+    flame: 0, lit: false, out: false, ph: Math.random() * 100 }));
+  S.drawOrder = [...S.candles].sort((a, b) => a.by - b.by);
+  S.lightOrder = [...S.candles].sort((a, b) => a.bx - b.bx);
+}
+function go(state) {
+  S.state = state; S.st = 0;
+  if (state === "celebrate") {
+    for (let i = 0; i < 220; i++) addConfetti(rand(-H * 0.6, 0));
+    for (const x of [220, 580, 400]) launch(x, rand(220, 380));
+  }
+}
+function pressStart() { if (S.state === "title" && S.st > 0.4) go("intro"); }
+
+function burst(x, y, n, color, speed = [80, 300], life = [1.0, 1.9], size = 2, gravity = 90) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), v = rand(...speed) * (0.6 + 0.4 * Math.random()), lf = rand(...life);
+    S.sparks.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: lf, max: lf,
+      col: Math.random() < 0.8 ? color : [255, 248, 230], size, tw: Math.random() < 0.35, g: gravity });
+  }
+}
+function launch(x, ty) { S.rockets.push({ x, y: H + 10, vx: rand(-25, 25), vy: -rand(780, 900), ty, col: pick(SPARK_COLORS) }); }
+function addConfetti(y) {
+  S.confetti.push({ x: rand(-20, W + 20), y: y === undefined ? -20 : y, vx: rand(-20, 20), vy: rand(70, 170),
+    ang: rand(0, 6.28), spin: rand(-4, 4), flip: rand(0, 6.28), sz: rand(4, 9), col: pick(CONFETTI_COLORS), fs: rand(0.6, 1.8) });
+}
+function addSmoke(x, y) { S.smoke.push({ x: x + rand(-2, 2), y, vx: rand(-10, 10), vy: -rand(35, 60), r: rand(6, 10), age: 0, life: rand(1.8, 3.0) }); }
+function poisson(l) { let k = 0, p = Math.exp(-l), s = p, u = Math.random(); while (u > s) { k++; p *= l / k; s += p; } return k; }
+
+function update(dt) {
+  S.t += dt; S.st += dt;
+  const s = S.state, st = S.st;
+  if (s === "intro") {
+    S.cakeY = lerp(H + 60, CAKE_Y, easeOutBack(st / 1.7, 1.1));
+    S.lightOrder.forEach((c, i) => {
+      if (st > 2.6 + i * 0.22 && !c.lit) {
+        c.lit = true;
+        burst(CAKE_X + c.bx, S.cakeY + c.by - c.h - 6, 14, [255, 200, 110], [30, 110], [0.3, 0.7], 1, 60);
+      }
+    });
+    if (st > 2.6 + N_CANDLES * 0.22 + 0.9) go("countdown");
+  } else if (s === "countdown") {
+    if (st > 3.15) go("wish");
+  } else if (s === "wish") {
+    S.hold = S.holding ? Math.min(1, S.hold + dt / 2.4) : Math.max(0, S.hold - dt * 0.7);
+    if (S.hold >= 1) go("blow");
+  } else if (s === "blow") {
+    S.lightOrder.forEach((c, i) => { if (st > 0.15 + i * 0.07) c.out = true; });
+    if (st > 2.8) go("reveal");
+  } else if (s === "reveal") {
+    if (st > 3.6) go("celebrate");
+  } else if (s === "celebrate") {
+    S.nextFw -= dt;
+    if (S.nextFw <= 0) { launch(rand(140, W - 140), rand(170, 470)); S.nextFw = rand(0.45, 1.1); }
+    for (let k = poisson(70 * dt); k > 0; k--) if (S.confetti.length < 520) addConfetti();
+    S.nextBalloon -= dt;
+    if (S.nextBalloon <= 0) {
+      S.balloons.push({ x: rand(90, W - 90), y: H + 80, vy: -rand(70, 110), ph: rand(0, 6.3), art: pick(art.balloons) });
+      S.nextBalloon = rand(2.0, 3.6);
+    }
+  }
+  const darkStates = ["countdown", "wish", "blow", "reveal"];
+  S.mixDark = approach(S.mixDark, darkStates.includes(s) ? 1 : 0, 2.0, dt);
+  S.mixParty = approach(S.mixParty, s === "celebrate" ? 1 : 0, 1.5, dt);
+  S.cakeDim = approach(S.cakeDim, { countdown: 0.6, wish: 0.6, blow: 0.9 }[s] || 0, 2.5, dt);
+  S.dark = approach(S.dark, s === "blow" && st > 0.5 ? 0.9 : 0, s === "blow" ? 3.0 : 2.2, dt);
+  const rv = s === "reveal" && st > 0.2 ? 1 : 0;
+  S.reveal = approach(S.reveal, rv, rv ? 1.6 : 1.2, dt);
+  S.promptA = approach(S.promptA, s === "wish" && !S.holding && S.hold < 0.02 && st > 0.3 ? 1 : 0, 6, dt);
+  S.keepA = approach(S.keepA, s === "wish" && S.hold > 0.01 ? 1 : 0, 6, dt);
+
+  for (const c of S.candles) {
+    const target = c.lit && !c.out ? 1 : 0;
+    c.flame = approach(c.flame, target, target ? 7 : 16, dt);
+    if (c.out && ["blow", "reveal", "celebrate"].includes(s) && Math.random() < (s === "blow" ? 14 : 2.5) * dt)
+      addSmoke(CAKE_X + c.bx, S.cakeY + c.by - c.h - 4);
+  }
+  S.rockets = S.rockets.filter(r => {
+    r.x += r.vx * dt; r.y += r.vy * dt; r.vy += 420 * dt;
+    S.sparks.push({ x: r.x, y: r.y, vx: rand(-15, 15), vy: rand(20, 60), life: 0.4, max: 0.4, col: [255, 200, 140], size: 1, tw: false, g: 40 });
+    if (r.y <= r.ty || r.vy > -120) { burst(r.x, r.y, 110 + Math.floor(Math.random() * 40), r.col); return false; }
+    return true;
+  });
+  const drag = Math.exp(-1.6 * dt);
+  S.sparks = S.sparks.filter(p => {
+    p.life -= dt; if (p.life <= 0) return false;
+    p.vx *= drag; p.vy = p.vy * drag + p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; return true;
+  });
+  S.confetti = S.confetti.filter(c => {
+    c.flip += c.fs * 4 * dt; c.ang += c.spin * dt;
+    c.x += (c.vx + Math.sin(S.t * 1.5 + c.flip) * 25) * dt; c.y += c.vy * dt; return c.y < H + 30;
+  });
+  S.balloons = S.balloons.filter(b => (b.y += b.vy * dt) > -260);
+  S.smoke = S.smoke.filter(p => {
+    p.age += dt; if (p.age >= p.life) return false;
+    p.x += (p.vx + Math.sin(p.age * 3 + p.y * 0.05) * 12) * dt; p.y += p.vy * dt; p.r += 14 * dt; return true;
+  });
+}
+
+function glow(img, x, y, k) {
+  if (k <= 0.004) return;
+  ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = clamp(k);
+  ctx.drawImage(img, x - img.width / 2, y - img.height / 2);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+}
+
+function drawFlame(c, x, y) {
+  const f = c.flame; if (f < 0.02) return;
+  const t = S.t;
+  let flick = 1 + 0.09 * Math.sin(t * 13 + c.ph) + 0.05 * Math.sin(t * 29 + c.ph * 2) + rand(-0.03, 0.03);
+  let lean = 1.6 * Math.sin(t * 2.3 + c.ph);
+  if (S.state === "wish") { lean += -14 * S.hold * (0.8 + 0.2 * Math.sin(t * 17 + c.ph)); flick *= 1 - 0.35 * S.hold; }
+  const fh = 26 * f * flick, fw = 5.2 * f;
+  const shape = (k, dy, col) => {
+    const L = [], R = [];
+    for (let i = 0; i <= 12; i++) {
+      const u = i / 12, hw = fw * k * 2 * Math.sqrt(Math.max(0, u * (1 - u))) * (1 - u) ** 0.35;
+      const yy = y + 3 - fh * k * u - dy, xx = x + lean * k * u * u;
+      L.push([xx - hw, yy]); R.push([xx + hw, yy]);
+    }
+    const pts = L.concat(R.reverse());
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(...pts[0]); for (const p of pts) ctx.lineTo(...p); ctx.fill();
+  };
+  shape(1.0, 0, "rgb(255,150,50)"); shape(0.72, 0, "rgb(255,214,120)");
+  shape(0.42, 0, "rgb(255,250,228)"); shape(0.18, -1, "rgb(90,120,255)");
+}
+
+function layer(img, a) { if (a > 0.003) { ctx.globalAlpha = clamp(a); ctx.drawImage(img, 0, 0); ctx.globalAlpha = 1; } }
+
+function draw() {
+  const s = S.state, st = S.st, t = S.t;
+  ctx.drawImage(art.bgBlue, 0, 0);
+  layer(art.bgDark, S.mixDark);
+  layer(art.bgParty, S.mixParty);
+
+  const vis = 1 - 0.6 * S.mixParty;
+  for (const [x, y, b, sp, ph, big] of art.stars) {
+    const k = b * (0.45 + 0.55 * Math.sin(t * sp + ph) ** 2) * vis, c = 200 * k | 0;
+    ctx.fillStyle = `rgb(${c},${c},${Math.min(255, c + 20)})`;
+    ctx.fillRect(x - (big ? 1.5 : 0.75), y - (big ? 1.5 : 0.75), big ? 3 : 1.5, big ? 3 : 1.5);
+  }
+  layer(art.reveal, S.reveal);
+  layer(art.spot, S.mixParty * (0.85 + 0.15 * Math.sin(t * 1.3)));
+
+  // fireworks
+  if (S.sparks.length) {
+    ctx.globalCompositeOperation = "lighter"; ctx.lineCap = "round";
+    for (const p of S.sparks) {
+      if (p.tw && Math.random() < 0.35) continue;
+      const k = (p.life / p.max) ** 1.3;
+      ctx.strokeStyle = rgb(p.col, k); ctx.lineWidth = p.size + 1;
+      ctx.beginPath(); ctx.moveTo(p.x - p.vx * 0.06, p.y - p.vy * 0.06); ctx.lineTo(p.x, p.y); ctx.stroke();
+    }
+    ctx.globalCompositeOperation = "source-over";
+    for (const r of S.rockets) glow(art.dotGlow, r.x, r.y, 0.6);
+  }
+
+  // balloons
+  for (const b of S.balloons) {
+    const bx = b.x + Math.sin(t * 1.2 + b.ph) * 14, by = b.y, a = b.art;
+    ctx.drawImage(a, bx - a.width / 2, by - a.height / 2);
+    ctx.strokeStyle = "rgb(190,190,205)"; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 0; i < 14; i++) {
+      const px = bx + Math.sin(t * 2 + b.ph + i * 0.35) * 4, py = by + a.height / 2 - 4 + i * 9;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.stroke();
+  }
+
+  // cake
+  if (S.cakeY < H + 50) {
+    const cy = S.cakeY;
+    blitCenter(art.shadow, W / 2, cy + 495, 0.9);
+    ctx.drawImage(art.cake, CAKE_X, cy);
+    layer2(art.dark, CAKE_X, cy, S.cakeDim);
+    for (const c of S.drawOrder) {
+      const x = CAKE_X + c.bx, y = cy + c.by, sp = c.sprite;
+      ctx.drawImage(sp, x - sp.width / 2, y - sp.height + 3);
+      drawFlame(c, x, y - c.h - 3);
+    }
+    const total = S.candles.reduce((a, c) => a + c.flame, 0) / N_CANDLES;
+    if (total > 0.01) {
+      const flick = 0.92 + 0.08 * Math.sin(t * 7);
+      glow(art.cakeGlow, W / 2, cy + 170, total * 0.9 * flick);
+      for (const c of S.candles) glow(art.flameGlow, CAKE_X + c.bx, cy + c.by - c.h - 12, c.flame * 0.55 * flick);
+    }
+  }
+
+  if (S.dark > 0.003) { ctx.fillStyle = `rgba(0,0,0,${S.dark})`; ctx.fillRect(0, 0, W, H); }
+
+  for (const p of S.smoke) {
+    const life = p.age / p.life, a = (1 - life) * Math.min(1, p.age * 6) * 0.16, size = p.r * 2;
+    ctx.globalAlpha = a; ctx.drawImage(art.puff, p.x - size / 2, p.y - size / 2, size, size); ctx.globalAlpha = 1;
+  }
+
+  // text
+  if (s === "title") {
+    blitCenter(art.tTitle, W / 2, 460, windowF(st, 0.2, 1.4, 99, 100));
+    blitCenter(art.tSub, W / 2, 540, windowF(st, 1.0, 2.0, 99, 100));
+    if (st > 2.0) blitCenter(art.tEnter, W / 2, 650, smooth((st - 2.0) / 0.6) * (0.55 + 0.45 * Math.sin(t * 2.4)));
+  } else if (s === "intro") {
+    blitCenter(art.tTitle, W / 2, 460, 1 - smooth(st / 0.6));
+    blitCenter(art.tSub, W / 2, 540, 1 - smooth(st / 0.6));
+    blitCenter(art.tSomeone, W / 2, 230, windowF(st, 1.2, 1.9, 4.3, 5.0));
+  } else if (s === "countdown") {
+    const n = 3 - Math.min(2, Math.floor(st)), lt = st - Math.floor(st);
+    blitCenter(art.tCount[n], W / 2, 330, windowF(lt, 0, 0.15, 0.65, 0.98) * 0.75, 1.4 - 0.4 * easeOutCubic(lt / 0.45));
+  }
+  if (S.promptA > 0.003) blitCenter(art.tHold, W / 2, 1010, S.promptA * (0.6 + 0.4 * Math.sin(t * 2.4)));
+  if (S.keepA > 0.003) {
+    blitCenter(art.tKeep, W / 2, 1000, S.keepA);
+    const bw = 300, by = 1050, x0 = W / 2 - bw / 2, xe = x0 + bw * S.hold;
+    ctx.globalAlpha = S.keepA;
+    ctx.strokeStyle = "rgb(70,62,46)"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, by); ctx.lineTo(x0 + bw, by); ctx.stroke();
+    if (S.hold > 0.005) { ctx.strokeStyle = "rgb(236,200,120)"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x0, by); ctx.lineTo(xe, by); ctx.stroke(); }
+    ctx.globalAlpha = 1;
+    glow(art.dotGlow, xe, by, S.keepA);
+    ctx.fillStyle = "rgb(255,240,200)"; ctx.beginPath(); ctx.arc(xe, by, 3, 0, 7); ctx.fill();
+  }
+  if (s === "reveal" || (s === "celebrate" && st < 1)) {
+    const out = s === "celebrate" ? smooth(st / 0.8) : 0;
+    const a1 = s === "reveal" ? windowF(st, 0.5, 1.4, 99, 100) : 1, a2 = s === "reveal" ? windowF(st, 1.2, 2.1, 99, 100) : 1;
+    blitCenter(art.tMade, W / 2, 230, a1 * (1 - out), 1 + 0.04 * (1 - easeOutCubic(st / 1.4)));
+    blitCenter(art.tBegin, W / 2, 300, a2 * (1 - out));
+  }
+  if (s === "celebrate") {
+    for (const [img, x, y, i] of art.letters) {
+      const lt = (st - 0.9 - 0.07 * i) / 0.55;
+      if (lt > 0) blitCenter(img, x, y + Math.sin(t * 2 + i * 0.5) * 3 * smooth(lt - 1), clamp(lt * 3), easeOutBack(lt, 2.0));
+    }
+    blitCenter(art.tTag, W / 2, 1115, smooth((st - 2.2) / 0.9));
+    if (st > 7) blitCenter(art.tReplay, W / 2, 1165, smooth((st - 7) / 0.8) * (0.5 + 0.4 * Math.sin(t * 2.4)));
+  }
+
+  // confetti in front of everything
+  for (const c of S.confetti) {
+    const wk = Math.abs(Math.cos(c.flip)), k = 0.55 + 0.45 * wk;
+    const hw = c.sz * 0.5, hh = c.sz * 0.5 * (0.25 + 0.75 * wk);
+    ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.ang);
+    ctx.fillStyle = rgb(c.col, k); ctx.fillRect(-hw, -hh, hw * 2, hh * 2); ctx.restore();
+  }
+  if (art.tHint.width > 30 && (s === "reveal" || s === "celebrate" || (s === "wish" && S.hold === 0 && st > 1.5)))
+    blitCenter(art.tHint, W / 2, H - 22, 0.8);
+}
+function layer2(img, x, y, a) { if (a > 0.003) { ctx.globalAlpha = clamp(a); ctx.drawImage(img, x, y); ctx.globalAlpha = 1; } }
+
+// --- input -----------------------------------------------------------------
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.().catch(() => {});
+}
+addEventListener("keydown", e => {
+  if (e.code === "Enter" || e.code === "NumpadEnter") pressStart();
+  else if (e.code === "Space") { e.preventDefault(); S.holding = true; }
+  else if (e.code === "KeyR") reset();
+  else if (e.code === "KeyF") toggleFullscreen();
+});
+addEventListener("keyup", e => { if (e.code === "Space") S.holding = false; });
+canvas.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  if (S.state === "celebrate" && S.st > 7) { reset(); return; }
+  pressStart(); S.holding = true;
+});
+for (const ev of ["pointerup", "pointercancel", "pointerleave"]) canvas.addEventListener(ev, () => { S.holding = false; });
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+// --- main loop -------------------------------------------------------------
+buildArt();
+reset();
+const shot = new URLSearchParams(location.search).get("shot");     // test hook: ?shot=24 renders the auto-played show at 24 s
+if (shot !== null) {
+  const dt = 1 / 60;
+  for (let T = 0; T < +shot; T += dt) {
+    if (T > 1 && S.state === "title") pressStart();
+    if (S.state === "wish" && S.st > 1) S.holding = true;
+    update(dt);
+  }
+  draw();
+} else {
+  let last = performance.now();
+  requestAnimationFrame(function frame(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 20); last = now;
+    update(dt); draw();
+    requestAnimationFrame(frame);
+  });
+}
+</script>
+</body>
+</html>
